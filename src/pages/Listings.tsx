@@ -1,6 +1,9 @@
 import { useState, useEffect, useMemo } from 'react';
-import { collection, query, getDocs, limit, doc, updateDoc, getDoc } from 'firebase/firestore';
-import { db } from '../firebase/config';
+import { collection, query, getDocs, limit, doc, getDoc, orderBy, startAfter } from 'firebase/firestore';
+import type { QueryDocumentSnapshot } from 'firebase/firestore';
+import { db, adminModerate } from '../firebase/config';
+import { useToast } from '../components/Toast';
+import { OVERLAY, NESTED_OVERLAY, PageHeader, StatusBadge } from '../components/ui';
 
 interface ListingData {
   id: string;
@@ -26,7 +29,6 @@ interface UserData {
   name: string;
   email: string;
   coins_balance: number;
-  is_verified?: boolean;
   status?: string;
   tel?: string;
   bio?: string;
@@ -37,7 +39,61 @@ interface UserData {
   location_name?: string;
 }
 
+const LISTINGS_PAGE = 200;
+const fmtDateTime = (d: Date) => d.toLocaleDateString('th-TH',
+  { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
+
+// Must match the app's categories (lib/screens/add_post_screen.dart).
+const CATEGORIES = [
+  'อุปกรณ์ไอที & แก็ดเจ็ต', 'แฟชั่น & เครื่องแต่งกาย', 'เกม & ของเล่น', 'ของใช้ในบ้าน & เฟอร์นิเจอร์',
+  'หนังสือ & เครื่องเขียน', 'กีฬา & กิจกรรมกลางแจ้ง', 'สุขภาพ & ความงาม', 'ดนตรี & ศิลปะ',
+  'อุปกรณ์สัตว์เลี้ยง', 'ยานพาหนะ & อะไหล่', 'อื่นๆ (Miscellaneous)',
+];
+
+/** One page of listings. Owner names come from the listing itself
+ * (owner_name); only listings missing it look the owner up, once each. */
+async function loadListingsPage(after: QueryDocumentSnapshot | null) {
+  const q = after
+    ? query(collection(db, 'listings'), orderBy('created_at', 'desc'), startAfter(after), limit(LISTINGS_PAGE))
+    : query(collection(db, 'listings'), orderBy('created_at', 'desc'), limit(LISTINGS_PAGE));
+  const snap = await getDocs(q);
+  const missing = [...new Set(snap.docs
+    .filter((d) => !d.data().owner_name && d.data().owner_id)
+    .map((d) => d.data().owner_id as string))];
+  const names: Record<string, string> = Object.fromEntries(await Promise.all(missing.map(async (id) => {
+    const u = await getDoc(doc(db, 'users', id));
+    return [id, (u.exists() && u.data().name) || 'ไม่มีชื่อ'] as const;
+  })));
+  const items: ListingData[] = snap.docs.map((docSnap) => {
+    const data = docSnap.data();
+    const created: Date | null = data.created_at?.toDate?.() ?? null;
+    const updated: Date | null = data.updated_at?.toDate?.() ?? created;
+    return {
+      id: docSnap.id,
+      title: data.title || 'ไม่มีชื่อสิ่งของ',
+      category: data.category || 'ไม่ระบุหมวดหมู่',
+      description: data.description || 'ไม่มีคำอธิบาย',
+      estimated_coins: data.estimated_coins || 0,
+      condition: data.metadata?.condition || data.condition || 'ไม่ระบุสภาพ',
+      owner_id: data.owner_id || '',
+      owner_name: data.owner_name || names[data.owner_id] || 'ไม่ทราบชื่อ',
+      status: data.status || 'active',
+      thumbnail_url: data.thumbnail_url || '',
+      is_deleted: data.is_deleted || false,
+      province: data.location?.province || 'ไม่ระบุพิกัด',
+      created_at_string: created ? fmtDateTime(created) : 'ไม่ระบุ',
+      updated_at_string: updated ? fmtDateTime(updated) : 'ไม่ระบุ',
+      updated_at_ms: updated ? updated.getTime() : 0,
+    };
+  });
+  return { items, last: snap.docs[snap.docs.length - 1] ?? null, hasMore: snap.docs.length === LISTINGS_PAGE };
+}
+
+// Shown to the owner in the app's My Listings.
+const LISTING_BAN_REASONS = ['ของผิดกฎหมายหรือต้องห้าม', 'ของปลอม / ละเมิดลิขสิทธิ์', 'รูปหรือรายละเอียดไม่ตรงกับของจริง', 'หลอกลวง', 'สแปม / ลงซ้ำ', 'ไม่เหมาะสม'];
+
 export default function Listings() {
+  const toast = useToast();
   const [listings, setListings] = useState<ListingData[]>([]);
   const [isLoading, setIsLoading] = useState(true);
   
@@ -49,7 +105,7 @@ export default function Listings() {
   const [isFetchingUser, setIsFetchingUser] = useState(false);
 
   const [searchTerm, setSearchTerm] = useState('');
-  const [filterStatus, setFilterStatus] = useState<'all' | 'active' | 'completed' | 'banned'>('all');
+  const [filterStatus, setFilterStatus] = useState<'all' | 'active' | 'in_progress' | 'completed' | 'banned'>('all');
   const [filterCategory, setFilterCategory] = useState('all');
 
   const [sortConfig, setSortConfig] = useState<{ key: 'coins' | 'date' | null, direction: 'asc' | 'desc' }>({ 
@@ -57,85 +113,58 @@ export default function Listings() {
     direction: 'desc' 
   });
 
+  // Newest first, a page at a time, so listings past the first page aren't
+  // silently missing from the table and the search.
+  const [lastDoc, setLastDoc] = useState<QueryDocumentSnapshot | null>(null);
+  const [hasMore, setHasMore] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
+
   useEffect(() => {
-    fetchListings();
+    let cancelled = false;
+    loadListingsPage(null)
+      .then((page) => {
+        if (cancelled) return;
+        setListings(page.items);
+        setLastDoc(page.last);
+        setHasMore(page.hasMore);
+      })
+      .catch((error) => console.error("เกิดข้อผิดพลาดในการดึงข้อมูลสิ่งของ:", error))
+      .finally(() => { if (!cancelled) setIsLoading(false); });
+    return () => { cancelled = true; };
   }, []);
 
-  const fetchListings = async () => {
-    setIsLoading(true);
+  const loadMore = async () => {
+    if (!lastDoc) return;
+    setIsLoadingMore(true);
     try {
-      const q = query(collection(db, 'listings'), limit(100));
-      const querySnapshot = await getDocs(q);
-      
-      const fetchedData: ListingData[] = await Promise.all(
-        querySnapshot.docs.map(async (docSnap) => {
-          const data = docSnap.data();
-          
-          let formattedDate = 'ไม่ระบุ';
-          if (data.created_at) {
-            formattedDate = data.created_at.toDate().toLocaleDateString('th-TH', { 
-              year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' 
-            });
-          }
-
-          let updatedDate = 'ไม่ระบุ';
-          let updatedMs = 0;
-          if (data.updated_at) {
-            const dateObj = data.updated_at.toDate();
-            updatedDate = dateObj.toLocaleDateString('th-TH', { 
-              year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' 
-            });
-            updatedMs = dateObj.getTime();
-          }
-
-          let ownerName = 'ไม่ทราบชื่อ';
-          if (data.owner_id) {
-            const userSnap = await getDoc(doc(db, 'users', data.owner_id));
-            if (userSnap.exists()) {
-              ownerName = userSnap.data().name || 'ไม่มีชื่อ';
-            }
-          }
-
-          return {
-            id: docSnap.id,
-            title: data.title || 'ไม่มีชื่อสิ่งของ',
-            category: data.category || 'ไม่ระบุหมวดหมู่',
-            description: data.description || 'ไม่มีคำอธิบาย',
-            estimated_coins: data.estimated_coins || 0,
-            condition: data.metadata?.condition || data.condition || 'ไม่ระบุสภาพ',
-            owner_id: data.owner_id || '',
-            owner_name: ownerName,
-            status: data.status || 'active',
-            thumbnail_url: data.thumbnail_url || '',
-            is_deleted: data.is_deleted || false,
-            province: data.location?.province || 'ไม่ระบุพิกัด',
-            created_at_string: formattedDate,
-            updated_at_string: updatedDate,
-            updated_at_ms: updatedMs,
-          };
-        })
-      );
-      
-      setListings(fetchedData);
+      const page = await loadListingsPage(lastDoc);
+      setListings((prev) => [...prev, ...page.items]);
+      setLastDoc(page.last ?? lastDoc);
+      setHasMore(page.hasMore);
     } catch (error) {
       console.error("เกิดข้อผิดพลาดในการดึงข้อมูลสิ่งของ:", error);
     } finally {
-      setIsLoading(false);
+      setIsLoadingMore(false);
     }
   };
 
+  const [banReason, setBanReason] = useState(LISTING_BAN_REASONS[0]);
+
+  // Through the adminModerate Cloud Function: records the reason (the owner
+  // sees it in the app), closes reports about this listing, logs and notifies.
   const handleUpdateListingStatus = async (listingId: string, newStatus: string) => {
     setIsUpdating(true);
     try {
-      const listingRef = doc(db, 'listings', listingId);
-      await updateDoc(listingRef, { status: newStatus }); 
+      await adminModerate(newStatus === 'banned'
+        ? { action: 'ban_listing', listingId, reason: banReason, report: { type: 'listing', id: listingId } }
+        : { action: 'unban_listing', listingId });
       
       setListings(listings.map(item => item.id === listingId ? { ...item, status: newStatus } : item));
       if (selectedItem) setSelectedItem({ ...selectedItem, status: newStatus });
-      alert(`อัปเดตสถานะเป็น ${newStatus} สำเร็จ!`);
+      toast.success(newStatus === 'banned' ? 'ระงับประกาศแล้ว' : 'ยกเลิกการระงับแล้ว');
     } catch (error) {
       console.error("เกิดข้อผิดพลาด:", error);
-      alert('ไม่สามารถอัปเดตสถานะได้');
+      toast.error(`อัปเดตสถานะไม่สำเร็จ: ${(error as Error).message}`);
     } finally {
       setIsUpdating(false);
     }
@@ -158,18 +187,17 @@ export default function Listings() {
           name: data.name || 'ไม่มีชื่อ',
           email: data.email || 'ไม่มีอีเมล',
           coins_balance: data.coins_balance || 0,
-          is_verified: data.is_verified || false,
           status: data.status || 'active',
           tel: data.tel || '-',
           bio: data.bio || 'ไม่มีคำอธิบายโปรไฟล์',
           profile_img_url: data.profile_img_url || '',
-          rating_scores: data.rating_scores || 0,
-          rating_count: data.rating_count || 0,
+          rating_scores: data.owner_rating_scores || 0,
+          rating_count: data.owner_rating_count || 0,
           created_at_string: formattedDate,
           location_name: data.location?.display_name || '-',
         });
       } else {
-        alert('ไม่พบข้อมูลผู้ใช้นี้ในระบบ');
+        toast.error('ไม่พบข้อมูลผู้ใช้นี้ในระบบ');
       }
     } catch (error) {
       console.error(error);
@@ -187,7 +215,7 @@ export default function Listings() {
   };
 
   const processedListings = useMemo(() => {
-    let result = listings.filter(item => {
+    const result = listings.filter(item => {
       const matchSearch = item.title.toLowerCase().includes(searchTerm.toLowerCase()) || 
                           item.owner_name?.toLowerCase().includes(searchTerm.toLowerCase());
       const matchStatus = filterStatus === 'all' || item.status === filterStatus;
@@ -221,9 +249,7 @@ export default function Listings() {
 
   return (
     <div className="max-w-7xl mx-auto relative">
-      <div className="flex justify-between items-center mb-6">
-        <h2 className="text-2xl font-bold text-gray-800">จัดการสิ่งของ (Listings Moderation)</h2>
-      </div>
+      <PageHeader title="สิ่งของ" subtitle="ตรวจสอบประกาศและระงับประกาศที่ไม่เหมาะสม" />
 
       <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
         <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 flex items-center justify-between">
@@ -252,11 +278,12 @@ export default function Listings() {
         </div>
         <select 
           value={filterStatus} 
-          onChange={(e) => setFilterStatus(e.target.value as any)}
+          onChange={(e) => setFilterStatus(e.target.value as typeof filterStatus)}
           className="px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm font-medium focus:outline-none focus:ring-2 focus:ring-teal-500"
         >
           <option value="all">ทุกสถานะ</option>
           <option value="active">เปิดแลก (Active)</option>
+          <option value="in_progress">ระหว่างดีล (In progress)</option>
           <option value="completed">แลกสำเร็จ (Completed)</option>
           <option value="banned">ถูกระงับ (Banned)</option>
         </select>
@@ -266,9 +293,7 @@ export default function Listings() {
           className="px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm font-medium focus:outline-none focus:ring-2 focus:ring-teal-500"
         >
           <option value="all">ทุกหมวดหมู่</option>
-          <option value="อุปกรณ์ไอที & แก็ดเจ็ต">อุปกรณ์ไอที & แก็ดเจ็ต</option>
-          <option value="แฟชั่น & เครื่องแต่งกาย">แฟชั่น & เครื่องแต่งกาย</option>
-          <option value="อื่นๆ (Miscellaneous)">อื่นๆ (Miscellaneous)</option>
+          {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
         </select>
       </div>
 
@@ -333,13 +358,7 @@ export default function Listings() {
                       <span className="text-gray-800">{item.updated_at_string}</span>
                     </td>
                     <td className="px-6 py-4">
-                      <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${
-                        item.status === 'banned' ? 'bg-red-100 text-red-800' : 
-                        item.status === 'completed' ? 'bg-gray-200 text-gray-800' : 
-                        'bg-green-100 text-green-800'
-                      }`}>
-                        {item.status.toUpperCase()}
-                      </span>
+                      <StatusBadge status={item.status} />
                     </td>
                     <td className="px-6 py-4 text-center">
                       <button 
@@ -355,10 +374,18 @@ export default function Listings() {
             </tbody>
           </table>
         </div>
+        {hasMore && !isLoading && (
+          <div className="p-4 border-t border-gray-100 text-center">
+            <button onClick={loadMore} disabled={isLoadingMore}
+              className="px-4 py-2 text-sm font-semibold text-teal-700 bg-teal-50 rounded-lg hover:bg-teal-100 disabled:opacity-50">
+              {isLoadingMore ? 'กำลังโหลด...' : 'โหลดสิ่งของเพิ่ม'}
+            </button>
+          </div>
+        )}
       </div>
 
       {selectedItem && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-500/10 backdrop-blur-md px-4 transition-all">
+        <div className={OVERLAY}>
           <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl border border-gray-100 overflow-hidden transform transition-all flex flex-col max-h-[90vh]">
             
             <div className="bg-gray-50/80 backdrop-blur-sm px-6 py-4 border-b border-gray-100 flex justify-between items-center">
@@ -423,26 +450,36 @@ export default function Listings() {
             </div>
 
             <div className="p-6 bg-gray-50 border-t border-gray-100">
-              <h5 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3">อำนาจจัดการโพสต์</h5>
-              <div className="flex gap-3">
-                {selectedItem.status !== 'banned' ? (
+              <h5 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-3">จัดการประกาศ</h5>
+              {selectedItem.status === 'in_progress' ? (
+                <p className="text-sm text-amber-700 bg-amber-50 border border-amber-100 rounded-lg p-3">
+                  ประกาศนี้อยู่ระหว่างแลกเปลี่ยน ระงับได้หลังดีลเสร็จหรือถูกยกเลิก
+                </p>
+              ) : selectedItem.status === 'completed' ? (
+                <p className="text-sm text-gray-500">แลกเปลี่ยนเสร็จแล้ว ไม่ต้องจัดการ</p>
+              ) : selectedItem.status !== 'banned' ? (
+                <div className="flex gap-3">
+                  <select value={banReason} onChange={e => setBanReason(e.target.value)}
+                    className="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white">
+                    {LISTING_BAN_REASONS.map(r => <option key={r} value={r}>เหตุผล: {r}</option>)}
+                  </select>
                   <button 
                     disabled={isUpdating}
                     onClick={() => handleUpdateListingStatus(selectedItem.id, 'banned')}
-                    className="flex-1 py-3 bg-red-50 text-red-700 font-bold rounded-xl border border-red-200 hover:bg-red-100 transition-colors shadow-sm"
+                    className="px-5 py-2.5 bg-red-600 text-white font-semibold rounded-lg hover:bg-red-700 transition-colors disabled:opacity-50"
                   >
-                    🚫 ระงับโพสต์นี้ (Ban Item)
+                    ระงับประกาศ
                   </button>
-                ) : (
-                  <button 
-                    disabled={isUpdating}
-                    onClick={() => handleUpdateListingStatus(selectedItem.id, 'active')}
-                    className="flex-1 py-3 bg-green-600 text-white font-bold rounded-xl hover:bg-green-700 transition-colors shadow-sm shadow-green-200"
-                  >
-                    ✅ ยกเลิกการระงับ (Unban)
-                  </button>
-                )}
-              </div>
+                </div>
+              ) : (
+                <button 
+                  disabled={isUpdating}
+                  onClick={() => handleUpdateListingStatus(selectedItem.id, 'active')}
+                  className="w-full py-2.5 bg-green-600 text-white font-semibold rounded-lg hover:bg-green-700 transition-colors disabled:opacity-50"
+                >
+                  ยกเลิกการระงับ
+                </button>
+              )}
             </div>
 
           </div>
@@ -451,7 +488,7 @@ export default function Listings() {
 
       {/* 🟢 6. เพิ่ม User Modal (ซ้อนทับ Modal ด้านบนได้) */}
       {selectedUser && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-800/40 backdrop-blur-sm px-4 transition-all">
+        <div className={NESTED_OVERLAY}>
           <div className="bg-white w-full max-w-lg rounded-2xl shadow-2xl border border-gray-100 overflow-hidden transform transition-all">
             
             <div className="bg-gray-50/80 backdrop-blur-sm px-6 py-4 border-b border-gray-100 flex justify-between items-center">
@@ -477,7 +514,6 @@ export default function Listings() {
                     <div className="flex-1 min-w-0">
                       <h4 className="text-xl font-bold text-gray-900 truncate flex items-center gap-1.5">
                         {selectedUser.name}
-                        {selectedUser.is_verified && <span className="text-sm">✅</span>}
                       </h4>
                       <p className="text-xs text-gray-400 truncate mt-0.5">UID: {selectedUser.id}</p>
                     </div>

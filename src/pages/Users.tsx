@@ -1,13 +1,17 @@
 import { useState, useEffect, useMemo } from 'react';
-import { collection, query, where, getDocs, limit, doc, updateDoc, getDoc } from 'firebase/firestore';
-import { db } from '../firebase/config';
+import { collection, query, where, getDocs, limit, doc, getDoc, orderBy, startAfter } from 'firebase/firestore';
+import type { QueryDocumentSnapshot } from 'firebase/firestore';
+import { db, adminModerate } from '../firebase/config';
+import { useToast } from '../components/Toast';
+import { OVERLAY, NESTED_OVERLAY, PageHeader, StatusBadge } from '../components/ui';
 
 interface UserData {
   id: string;
   name: string;
   email: string;
   coins_balance: number;
-  is_verified?: boolean;
+  // Mirrors Firebase Auth emailVerified (the app keeps it in sync).
+  is_email_verified?: boolean;
   status?: string;
   tel?: string;
   bio?: string;
@@ -18,7 +22,18 @@ interface UserData {
   location_name?: string;
   updated_at_string?: string;
   updated_at_ms?: number;
+  ban_reason?: string;
+  banned_until_string?: string; // empty = permanent (when banned)
 }
+
+// Ban form choices. days = null means permanent: the Cloud Function
+// onUserBanChanged then also disables the account's login.
+const BAN_REASONS = ['สแปม / ลงของซ้ำ', 'ฉ้อโกง / หลอกลวง', 'ของผิดกฎหมายหรือต้องห้าม', 'คุกคาม / ใช้คำหยาบ', 'ไม่มาตามนัดซ้ำหลายครั้ง', 'อื่นๆ'];
+const BAN_DURATIONS: { label: string; days: number | null }[] = [
+  { label: '3 วัน', days: 3 }, { label: '7 วัน', days: 7 }, { label: '30 วัน', days: 30 }, { label: 'ถาวร', days: null },
+];
+const thaiDateTime = (d: Date) =>
+  d.toLocaleDateString('th-TH', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
 
 interface ListingData {
   id: string;
@@ -56,19 +71,57 @@ interface FullListingData {
   updated_at_string: string;
 }
 
+const ITEM_FILTERS = [
+  ['all', 'ทั้งหมด'], ['active', 'เปิดแลก'], ['in_progress', 'ระหว่างดีล'], ['completed', 'แลกแล้ว'], ['banned', 'ถูกระงับ'],
+] as const;
+const USERS_PAGE = 200;
+const isRegularUser = (d: QueryDocumentSnapshot) => d.data().role !== 'admin';
+const fmtDate = (d: Date, withTime = true) => d.toLocaleDateString('th-TH',
+  withTime ? { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' }
+           : { year: 'numeric', month: 'long', day: 'numeric' });
+
+function toUserData(snap: QueryDocumentSnapshot): UserData {
+  const data = snap.data();
+  const created: Date | null = data.created_at?.toDate?.() ?? null;
+  const updated: Date | null = data.updated_at?.toDate?.() ?? created;
+  return {
+    id: snap.id,
+    name: data.name || 'ไม่มีชื่อ',
+    email: data.email || 'ไม่มีอีเมล',
+    coins_balance: data.coins_balance || 0,
+    is_email_verified: data.is_email_verified === true,
+    status: data.status || 'active',
+    tel: data.tel || 'ยังไม่ได้ลงทะเบียน',
+    bio: data.bio || 'ไม่มีคำอธิบายโปรไฟล์',
+    profile_img_url: data.profile_img_url || '',
+    // The app keeps the running average in owner_rating_scores.
+    rating_scores: data.owner_rating_scores || 0,
+    rating_count: data.owner_rating_count || 0,
+    created_at_string: created ? fmtDate(created, false) : 'ไม่ระบุ',
+    location_name: data.location?.display_name || 'ไม่ระบุตำแหน่ง',
+    updated_at_string: updated ? fmtDate(updated) : 'ไม่ระบุ',
+    updated_at_ms: updated ? updated.getTime() : 0,
+    ban_reason: data.ban_reason || '',
+    banned_until_string: data.banned_until ? thaiDateTime(data.banned_until.toDate()) : '',
+  };
+}
+
 export default function Users() {
+  const toast = useToast();
   const [users, setUsers] = useState<UserData[]>([]);
   const [isLoading, setIsLoading] = useState(true);
+  const [isLoadingMore, setIsLoadingMore] = useState(false);
   
   const [selectedUser, setSelectedUser] = useState<UserData | null>(null);
   const [isUpdating, setIsUpdating] = useState(false);
+  const [banForm, setBanForm] = useState<{ reason: string; detail: string; days: number | null } | null>(null);
 
   const [modalView, setModalView] = useState<'profile' | 'items' | 'reviews'>('profile');
   const [userItems, setUserItems] = useState<ListingData[]>([]);
   const [userReviews, setUserReviews] = useState<ReviewData[]>([]);
   const [isFetchingExtra, setIsFetchingExtra] = useState(false);
 
-  const [itemFilter, setItemFilter] = useState<'all' | 'active' | 'completed'>('all');
+  const [itemFilter, setItemFilter] = useState<'all' | 'active' | 'in_progress' | 'completed' | 'banned'>('all');
 
   const [searchTerm, setSearchTerm] = useState('');
   const [sortConfig, setSortConfig] = useState<{ key: 'coins' | 'updated_at' | null, direction: 'asc' | 'desc' }>({
@@ -80,78 +133,86 @@ export default function Users() {
   const [selectedItemDetail, setSelectedItemDetail] = useState<FullListingData | null>(null);
   const [isFetchingItem, setIsFetchingItem] = useState(false);
 
+  // Newest first, a page at a time ("โหลดเพิ่ม"), so nobody is silently
+  // missing once there are more users than one page.
+  const [lastUserDoc, setLastUserDoc] = useState<QueryDocumentSnapshot | null>(null);
+  const [hasMoreUsers, setHasMoreUsers] = useState(true);
+
   useEffect(() => {
-    fetchUsers();
+    let cancelled = false;
+    getDocs(query(collection(db, 'users'), orderBy('created_at', 'desc'), limit(USERS_PAGE)))
+      .then((snap) => {
+        if (cancelled) return;
+        setUsers(snap.docs.filter(isRegularUser).map(toUserData));
+        setLastUserDoc(snap.docs[snap.docs.length - 1] ?? null);
+        setHasMoreUsers(snap.docs.length === USERS_PAGE);
+      })
+      .catch((error) => console.error("เกิดข้อผิดพลาดในการดึงข้อมูลผู้ใช้:", error))
+      .finally(() => { if (!cancelled) setIsLoading(false); });
+    return () => { cancelled = true; };
   }, []);
 
-  const fetchUsers = async () => {
-    setIsLoading(true);
+  const loadMoreUsers = async () => {
+    if (!lastUserDoc) return;
+    setIsLoadingMore(true);
     try {
-      const q = query(collection(db, 'users'), where('role', '==', 'user'), limit(100));
-      const querySnapshot = await getDocs(q);
-      const fetchedUsers: UserData[] = [];
-      
-      querySnapshot.forEach((doc) => {
-        const data = doc.data();
-        
-        let formattedDate = 'ไม่ระบุ';
-        if (data.created_at) {
-          formattedDate = data.created_at.toDate().toLocaleDateString('th-TH', { year: 'numeric', month: 'long', day: 'numeric' });
-        }
-
-        let updatedDate = 'ไม่ระบุ';
-        let updatedMs = 0;
-        if (data.updated_at) {
-          const dateObj = data.updated_at.toDate();
-          updatedDate = dateObj.toLocaleDateString('th-TH', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-          updatedMs = dateObj.getTime();
-        } else if (data.created_at) {
-          const dateObj = data.created_at.toDate();
-          updatedDate = dateObj.toLocaleDateString('th-TH', { year: 'numeric', month: 'short', day: 'numeric' });
-          updatedMs = dateObj.getTime();
-        }
-
-        fetchedUsers.push({
-          id: doc.id,
-          name: data.name || 'ไม่มีชื่อ',
-          email: data.email || 'ไม่มีอีเมล',
-          coins_balance: data.coins_balance || 0,
-          is_verified: data.is_verified || false,
-          status: data.status || 'active',
-          tel: data.tel || 'ยังไม่ได้ลงทะเบียน',
-          bio: data.bio || 'ไม่มีคำอธิบายโปรไฟล์',
-          profile_img_url: data.profile_img_url || '',
-          rating_scores: data.rating_scores || 0,
-          rating_count: data.rating_count || 0,
-          created_at_string: formattedDate,
-          location_name: data.location?.display_name || 'ไม่ระบุตำแหน่ง',
-          updated_at_string: updatedDate,
-          updated_at_ms: updatedMs,
-        });
-      });
-      setUsers(fetchedUsers);
+      const snap = await getDocs(query(collection(db, 'users'), orderBy('created_at', 'desc'),
+        startAfter(lastUserDoc), limit(USERS_PAGE)));
+      setUsers((prev) => [...prev, ...snap.docs.filter(isRegularUser).map(toUserData)]);
+      setLastUserDoc(snap.docs[snap.docs.length - 1] ?? lastUserDoc);
+      setHasMoreUsers(snap.docs.length === USERS_PAGE);
     } catch (error) {
       console.error("เกิดข้อผิดพลาดในการดึงข้อมูลผู้ใช้:", error);
     } finally {
-      setIsLoading(false);
+      setIsLoadingMore(false);
     }
   };
 
-  const handleUpdateUserStatus = async (userId: string, field: string, value: any) => {
+  // Marks the email verified in Firebase Auth (what the app checks) through
+  // adminModerate; logged in the admin history. For testing, or for someone
+  // who can't receive the verification mail.
+  const handleVerifyEmail = async (user: UserData) => {
+    if (!confirm(`ยืนยันอีเมล ${user.email} แทนผู้ใช้?\nบัญชีนี้จะลงของและยื่นข้อเสนอได้ทันทีโดยไม่ต้องกดลิงก์ในอีเมล`)) return;
     setIsUpdating(true);
     try {
-      const userRef = doc(db, 'users', userId);
-      await updateDoc(userRef, { [field]: value, updated_at: new Date() });
-      
-      const now = new Date();
-      const updatedStr = now.toLocaleDateString('th-TH', { year: 'numeric', month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit' });
-
-      setUsers(users.map(u => u.id === userId ? { ...u, [field]: value, updated_at_string: updatedStr, updated_at_ms: now.getTime() } : u));
-      if (selectedUser) setSelectedUser({ ...selectedUser, [field]: value, updated_at_string: updatedStr });
-      alert('อัปเดตสถานะสำเร็จ!');
+      await adminModerate({ action: 'verify_email', userId: user.id });
+      setUsers(users.map(u => u.id === user.id ? { ...u, is_email_verified: true } : u));
+      if (selectedUser) setSelectedUser({ ...selectedUser, is_email_verified: true });
+      toast.success('ยืนยันอีเมลแล้ว');
     } catch (error) {
       console.error("เกิดข้อผิดพลาด:", error);
-      alert('ไม่สามารถอัปเดตสถานะได้');
+      toast.error(`ยืนยันอีเมลไม่สำเร็จ: ${(error as Error).message}`);
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
+  // Ban with reason + duration, or lift a ban, through the adminModerate
+  // Cloud Function (logs it, closes reports about the user, notifies them).
+  // onUserBanChanged then hides/restores their listings and, for a
+  // permanent ban, disables their login.
+  const handleBan = async (userId: string, ban: { reason: string; days: number | null } | null) => {
+    setIsUpdating(true);
+    try {
+      const now = new Date();
+      const until = ban && ban.days !== null ? new Date(now.getTime() + ban.days * 86400000) : null;
+      await adminModerate(ban
+        ? { action: 'ban_user', userId, reason: ban.reason, days: ban.days }
+        : { action: 'unban_user', userId });
+      const patch: Partial<UserData> = {
+        status: ban ? 'banned' : 'active',
+        ban_reason: ban ? ban.reason : '',
+        banned_until_string: until ? thaiDateTime(until) : '',
+        updated_at_string: thaiDateTime(now),
+        updated_at_ms: now.getTime(),
+      };
+      setUsers(users.map(u => u.id === userId ? { ...u, ...patch } : u));
+      if (selectedUser) setSelectedUser({ ...selectedUser, ...patch });
+      setBanForm(null);
+      toast.success(ban ? 'ระงับบัญชีแล้ว' : 'ปลดการระงับแล้ว');
+    } catch (error) {
+      console.error("เกิดข้อผิดพลาด:", error);
+      toast.error(`อัปเดตสถานะไม่สำเร็จ: ${(error as Error).message}`);
     } finally {
       setIsUpdating(false);
     }
@@ -176,69 +237,34 @@ export default function Users() {
     }
   };
 
+  // Reviews about this user (reviewee_id). Each review already carries both
+  // items (reviewer_item / reviewee_item); only reviewer names are looked up,
+  // once per reviewer.
   const handleFetchUserReviews = async (userId: string) => {
     setModalView('reviews');
     setIsFetchingExtra(true);
     try {
-      const q = query(collection(db, 'reviews'), where('target_id', '==', userId));
-      const querySnapshot = await getDocs(q);
-      
-      const reviewsData: ReviewData[] = await Promise.all(
-        querySnapshot.docs.map(async (reviewDoc) => {
-          const revData = reviewDoc.data();
-          const reviewerId = revData.reviewer_id || '';
-          const transactionId = revData.transaction_id || '';
-          
-          let reviewerName = 'ผู้ใช้ไม่ทราบชื่อ';
-          let targetItemTitle = 'สิ่งของถูกลบไปแล้ว';
-          let targetItemId = '';
-          let reviewerItemTitle = 'จ่ายด้วยเหรียญ Coins'; 
-          let reviewerItemId = '';
-
-          if (reviewerId) {
-            const userSnap = await getDoc(doc(db, 'users', reviewerId));
-            if (userSnap.exists()) reviewerName = userSnap.data().name || 'ไม่มีชื่อ';
-          }
-
-          if (transactionId) {
-            const txSnap = await getDoc(doc(db, 'transactions', transactionId));
-            if (txSnap.exists()) {
-              const txData = txSnap.data();
-              const listingIds: string[] = txData.listings || [];
-              
-              for (const listingId of listingIds) {
-                const listingSnap = await getDoc(doc(db, 'listings', listingId));
-                if (listingSnap.exists()) {
-                  const listingData = listingSnap.data();
-                  const listingTitle = listingData.title || listingData.metadata?.title || 'ไม่มีชื่อสิ่งของ';
-                  
-                  if (listingData.owner_id === userId) {
-                    targetItemTitle = listingTitle;
-                    targetItemId = listingId;
-                  } else {
-                    reviewerItemTitle = listingTitle;
-                    reviewerItemId = listingId;
-                  }
-                }
-              }
-            }
-          }
-
-          return {
-            id: reviewDoc.id,
-            reviewer_id: reviewerId,
-            reviewer_name: reviewerName,
-            rating: revData.rating || 0,
-            comment: revData.comment || '',
-            transaction_id: transactionId,
-            target_item_title: targetItemTitle,
-            target_item_id: targetItemId,
-            reviewer_item_title: reviewerItemTitle,
-            reviewer_item_id: reviewerItemId,
-          };
-        })
-      );
-      
+      const snap = await getDocs(query(collection(db, 'reviews'), where('reviewee_id', '==', userId)));
+      const reviewerIds = [...new Set(snap.docs.map((d) => d.data().reviewer_id as string).filter(Boolean))];
+      const names = Object.fromEntries(await Promise.all(reviewerIds.map(async (id) => {
+        const u = await getDoc(doc(db, 'users', id));
+        return [id, (u.exists() && u.data().name) || 'ไม่มีชื่อ'] as const;
+      })));
+      const reviewsData: ReviewData[] = snap.docs.map((reviewDoc) => {
+        const r = reviewDoc.data();
+        return {
+          id: reviewDoc.id,
+          reviewer_id: r.reviewer_id || '',
+          reviewer_name: names[r.reviewer_id] || 'ผู้ใช้ไม่ทราบชื่อ',
+          rating: r.rating || 0,
+          comment: r.comment || '',
+          transaction_id: r.transaction_id || '',
+          target_item_title: r.reviewee_item?.title || 'ไม่มีข้อมูลสิ่งของ',
+          target_item_id: r.reviewee_item?.listing_id || '',
+          reviewer_item_title: r.reviewer_item?.title || 'จ่ายด้วยเหรียญ Coins',
+          reviewer_item_id: r.reviewer_item?.listing_id || '',
+        };
+      });
       setUserReviews(reviewsData);
     } catch (error) {
       console.error("Error fetching reviews:", error);
@@ -291,7 +317,7 @@ export default function Users() {
           updated_at_string: updatedDate,
         });
       } else {
-        alert('ไม่พบข้อมูลสิ่งของนี้ในระบบ');
+        toast.error('ไม่พบข้อมูลสิ่งของนี้ในระบบ');
       }
     } catch (error) {
       console.error("เกิดข้อผิดพลาดในการดึงข้อมูลสิ่งของ:", error);
@@ -302,6 +328,7 @@ export default function Users() {
 
   const closeModal = () => {
     setSelectedUser(null);
+    setBanForm(null);
     setModalView('profile'); 
   };
 
@@ -314,7 +341,7 @@ export default function Users() {
   };
 
   const processedUsers = useMemo(() => {
-    let result = users.filter(user => {
+    const result = users.filter(user => {
       const term = searchTerm.toLowerCase();
       return (
         user.name.toLowerCase().includes(term) ||
@@ -343,18 +370,17 @@ export default function Users() {
 
   return (
     <div className="max-w-6xl mx-auto relative">
-      <div className="flex justify-between items-center mb-6">
-        <h2 className="text-2xl font-bold text-gray-800">จัดการผู้ใช้ (Users)</h2>
-        <span className="bg-teal-600 text-white px-4 py-2 rounded-xl text-sm font-medium shadow-sm">
-          ผลลัพธ์การค้นหา: {processedUsers.length} คน
+      <PageHeader title="ผู้ใช้" subtitle="ตรวจสอบบัญชี ยืนยันตัวตน และระงับการใช้งาน" right={
+        <span className="bg-white border border-gray-200 text-gray-600 px-3 py-1.5 rounded-lg text-sm font-medium">
+          แสดง {processedUsers.length} คน
         </span>
-      </div>
+      } />
 
       <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 mb-6 flex gap-4 items-center">
         <div className="flex-1">
           <input 
             type="text" 
-            placeholder="🔍 ค้นหาผู้ใช้ด้วย ชื่อบัญชี, ID บัญชี หรือ อีเมลติดต่อ..." 
+            placeholder="🔍 ค้นหาจากชื่อ, ID หรืออีเมล (ในรายการที่โหลดแล้ว)" 
             value={searchTerm}
             onChange={(e) => setSearchTerm(e.target.value)}
             className="w-full px-4 py-2.5 bg-gray-50 border border-gray-200 rounded-xl text-sm focus:outline-none focus:ring-2 focus:ring-teal-500"
@@ -395,17 +421,16 @@ export default function Users() {
                     <td className="px-6 py-4">
                       <div className="font-bold text-gray-900 flex items-center gap-2">
                         {user.name}
-                        {user.is_verified && <span title="Verified Trader">✅</span>}
+                        {!user.is_email_verified && <span className="text-[10px] font-semibold text-amber-700 bg-amber-50 px-1.5 py-0.5 rounded">ยังไม่ยืนยันอีเมล</span>}
                       </div>
                       <div className="text-xs text-gray-500 mt-0.5">{user.email}</div>
                       <div className="text-[10px] text-gray-400 font-mono mt-1">ID: {user.id}</div>
                     </td>
                     <td className="px-6 py-4">
-                      <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-medium ${
-                        user.status === 'banned' ? 'bg-red-100 text-red-800' : 'bg-green-100 text-green-800'
-                      }`}>
-                        {user.status === 'banned' ? 'ถูกระงับ' : 'ปกติ'}
-                      </span>
+                      <StatusBadge status={user.status === 'banned' ? 'banned' : 'active'} kind="user" />
+                      {user.status === 'banned' && (
+                        <div className="text-[11px] text-red-600 mt-1">{user.banned_until_string ? `ถึง ${user.banned_until_string}` : 'ถาวร'}</div>
+                      )}
                     </td>
                     <td className="px-6 py-4 text-yellow-600 font-bold">{user.coins_balance} 🪙</td>
                     <td className="px-6 py-4 text-gray-700 font-medium">{user.updated_at_string}</td>
@@ -423,10 +448,18 @@ export default function Users() {
             </tbody>
           </table>
         </div>
+        {hasMoreUsers && !isLoading && (
+          <div className="p-4 border-t border-gray-100 text-center">
+            <button onClick={loadMoreUsers} disabled={isLoadingMore}
+              className="px-4 py-2 text-sm font-semibold text-teal-700 bg-teal-50 rounded-lg hover:bg-teal-100 disabled:opacity-50">
+              {isLoadingMore ? 'กำลังโหลด...' : 'โหลดผู้ใช้เพิ่ม'}
+            </button>
+          </div>
+        )}
       </div>
 
       {selectedUser && (
-        <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-500/10 backdrop-blur-md px-4 transition-all">
+        <div className={OVERLAY}>
           <div className="bg-white w-full max-w-xl rounded-2xl shadow-2xl border border-gray-100 overflow-hidden transform transition-all">
             
             <div className="bg-gray-50/80 backdrop-blur-sm px-6 py-4 border-b border-gray-100 flex justify-between items-center">
@@ -456,7 +489,7 @@ export default function Users() {
                     <div className="flex-1 min-w-0">
                       <h4 className="text-xl font-bold text-gray-900 truncate flex items-center gap-1.5">
                         {selectedUser.name}
-                        {selectedUser.is_verified && <span className="text-sm">✅</span>}
+
                       </h4>
                       <p className="text-xs text-gray-400 truncate mt-0.5">UID: {selectedUser.id}</p>
                     </div>
@@ -522,23 +555,27 @@ export default function Users() {
                   </div>
 
                   <div className="pt-4 border-t border-gray-100 space-y-3">
-                    <h5 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-1">แผงควบคุมสิทธิ์การใช้งาน</h5>
+                    <h5 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-1">จัดการบัญชี</h5>
                     <div className="flex gap-3">
-                      <button 
-                        disabled={isUpdating}
-                        onClick={() => handleUpdateUserStatus(selectedUser.id, 'is_verified', !selectedUser.is_verified)}
-                        className={`flex-1 py-2.5 font-semibold rounded-xl text-sm transition-all border ${
-                          selectedUser.is_verified 
-                            ? 'bg-amber-50 text-amber-700 border-amber-200 hover:bg-amber-100' 
-                            : 'bg-blue-600 text-white border-transparent hover:bg-blue-700 shadow-sm shadow-blue-200'
-                        }`}
-                      >
-                        {selectedUser.is_verified ? '🔓 ยกเลิกสถานะ Verified' : '🎖️ อนุมัติสิทธิ์ Verified'}
-                      </button>
+                      {selectedUser.is_email_verified ? (
+                        <div className="flex-1 py-2.5 rounded-xl text-sm font-semibold text-center bg-emerald-50 text-emerald-700 border border-emerald-100">
+                          ✓ ยืนยันอีเมลแล้ว
+                        </div>
+                      ) : (
+                        <button
+                          disabled={isUpdating}
+                          onClick={() => handleVerifyEmail(selectedUser)}
+                          className="flex-1 py-2.5 font-semibold rounded-xl text-sm transition-all border bg-blue-600 text-white border-transparent hover:bg-blue-700 disabled:opacity-50"
+                        >
+                          ✉️ ยืนยันอีเมลแทนผู้ใช้
+                        </button>
+                      )}
 
                       <button 
                         disabled={isUpdating}
-                        onClick={() => handleUpdateUserStatus(selectedUser.id, 'status', selectedUser.status === 'banned' ? 'active' : 'banned')}
+                        onClick={() => selectedUser.status === 'banned'
+                          ? handleBan(selectedUser.id, null)
+                          : setBanForm(banForm ? null : { reason: BAN_REASONS[0], detail: '', days: 7 })}
                         className={`flex-1 py-2.5 font-semibold rounded-xl text-sm transition-all border ${
                           selectedUser.status === 'banned' 
                             ? 'bg-green-600 text-white border-transparent hover:bg-green-700 shadow-sm shadow-green-200' 
@@ -548,6 +585,50 @@ export default function Users() {
                         {selectedUser.status === 'banned' ? '✅ ปลดแบนคืนสิทธิ์' : '🚫 ระงับบัญชี (BAN)'}
                       </button>
                     </div>
+
+                    {selectedUser.status === 'banned' && (
+                      <div className="rounded-xl bg-red-50 border border-red-100 p-3 text-sm text-red-800 space-y-1">
+                        <p><span className="font-bold">เหตุผล:</span> {selectedUser.ban_reason || 'ไม่ระบุ'}</p>
+                        <p><span className="font-bold">ถึง:</span> {selectedUser.banned_until_string || 'ถาวร (ล็อกอินไม่ได้)'}</p>
+                      </div>
+                    )}
+
+                    {banForm && selectedUser.status !== 'banned' && (
+                      <div className="rounded-xl border border-red-200 p-4 space-y-3 bg-white">
+                        <div>
+                          <label className="text-xs font-bold text-gray-500">เหตุผล (ผู้ใช้จะเห็นข้อความนี้)</label>
+                          <select value={banForm.reason} onChange={e => setBanForm({ ...banForm, reason: e.target.value })}
+                            className="mt-1 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm">
+                            {BAN_REASONS.map(r => <option key={r} value={r}>{r}</option>)}
+                          </select>
+                          <input value={banForm.detail} onChange={e => setBanForm({ ...banForm, detail: e.target.value })}
+                            placeholder="รายละเอียดเพิ่มเติม (ไม่บังคับ)" maxLength={200}
+                            className="mt-2 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm" />
+                        </div>
+                        <div>
+                          <label className="text-xs font-bold text-gray-500">ระยะเวลา</label>
+                          <div className="mt-1 flex gap-2">
+                            {BAN_DURATIONS.map(d => (
+                              <button key={d.label} type="button" onClick={() => setBanForm({ ...banForm, days: d.days })}
+                                className={`flex-1 py-1.5 rounded-lg text-sm font-semibold border ${banForm.days === d.days ? 'bg-red-600 text-white border-red-600' : 'bg-white text-gray-600 border-gray-200'}`}>
+                                {d.label}
+                              </button>
+                            ))}
+                          </div>
+                          {banForm.days === null && <p className="text-xs text-red-600 mt-1">ถาวร: ผู้ใช้จะล็อกอินไม่ได้อีก</p>}
+                        </div>
+                        <div className="flex gap-2">
+                          <button type="button" onClick={() => setBanForm(null)}
+                            className="flex-1 py-2 rounded-lg text-sm font-semibold border border-gray-200 text-gray-600">ยกเลิก</button>
+                          <button type="button" disabled={isUpdating}
+                            onClick={() => handleBan(selectedUser.id, {
+                              reason: banForm.detail.trim() ? `${banForm.reason}: ${banForm.detail.trim()}` : banForm.reason,
+                              days: banForm.days,
+                            })}
+                            className="flex-1 py-2 rounded-lg text-sm font-semibold bg-red-600 text-white">ยืนยันระงับบัญชี</button>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 </>
               )}
@@ -555,9 +636,9 @@ export default function Users() {
               {modalView === 'items' && (
                 <div>
                   <div className="flex gap-2 mb-4">
-                    <button onClick={() => setItemFilter('all')} className={`px-3 py-1.5 rounded-lg text-sm font-semibold transition-colors border ${itemFilter === 'all' ? 'bg-teal-600 text-white border-teal-600' : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'}`}>ทั้งหมด</button>
-                    <button onClick={() => setItemFilter('active')} className={`px-3 py-1.5 rounded-lg text-sm font-semibold transition-colors border ${itemFilter === 'active' ? 'bg-teal-600 text-white border-teal-600' : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'}`}>กำลังแลก (Active)</button>
-                    <button onClick={() => setItemFilter('completed')} className={`px-3 py-1.5 rounded-lg text-sm font-semibold transition-colors border ${itemFilter === 'completed' ? 'bg-teal-600 text-white border-teal-600' : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'}`}>เสร็จสิ้น (Completed)</button>
+                    {ITEM_FILTERS.map(([value, label]) => (
+                      <button key={value} onClick={() => setItemFilter(value)} className={`px-3 py-1.5 rounded-lg text-sm font-semibold transition-colors border ${itemFilter === value ? 'bg-teal-600 text-white border-teal-600' : 'bg-white text-gray-600 border-gray-200 hover:bg-gray-50'}`}>{label}</button>
+                    ))}
                   </div>
 
                   {isFetchingExtra ? (
@@ -640,7 +721,7 @@ export default function Users() {
 
       {/* 🟢 6. เพิ่ม Modal สำหรับดูรายละเอียดสิ่งของ (ซ้อนทับ Modal หลัก) */}
       {selectedItemDetail && (
-        <div className="fixed inset-0 z-[60] flex items-center justify-center bg-slate-800/40 backdrop-blur-sm px-4 transition-all">
+        <div className={NESTED_OVERLAY}>
           <div className="bg-white w-full max-w-2xl rounded-2xl shadow-2xl border border-gray-100 overflow-hidden transform transition-all flex flex-col max-h-[90vh]">
             
             <div className="bg-gray-50/80 backdrop-blur-sm px-6 py-4 border-b border-gray-100 flex justify-between items-center">

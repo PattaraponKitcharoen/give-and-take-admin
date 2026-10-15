@@ -4,12 +4,19 @@ import { useAuth } from '../contexts/AuthContext';
 import { Outlet, Link, useNavigate, useLocation } from 'react-router-dom';
 
 
+const NAV = [
+  { to: '/', label: '📊 ภาพรวม' },
+  { to: '/reports', label: '🚩 รายงานจากผู้ใช้' },
+  { to: '/users', label: '👥 ผู้ใช้' },
+  { to: '/listings', label: '📦 สิ่งของ' },
+  { to: '/history', label: '🗂️ ประวัติการจัดการ' },
+];
+
 export default function AdminLayout() {
   const navigate = useNavigate();
   const location = useLocation();
-  const { currentUser } = useAuth(); // ดึงข้อมูล Admin ที่ล็อกอินอยู่มาใช้
+  const { currentUser } = useAuth();
 
-  // 🟢 ฟังก์ชันล็อกเอาต์
   const handleLogout = async () => {
     await signOut(auth);
     navigate('/login');
@@ -23,45 +30,24 @@ export default function AdminLayout() {
         </div>
         
         <nav className="flex-1 p-4 space-y-1">
-          <Link 
-            to="/" 
-            className={`flex items-center px-4 py-3 text-sm font-medium rounded-xl transition-colors ${
-              location.pathname === '/' 
-                ? 'bg-teal-50 text-primaryTeal' 
-                : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
-            }`}
-          >
-            📊 Dashboard
-          </Link>
-          
-          <Link 
-            to="/users" 
-            className={`flex items-center px-4 py-3 text-sm font-medium rounded-xl transition-colors ${
-              location.pathname === '/users' 
-                ? 'bg-teal-50 text-primaryTeal' 
-                : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
-            }`}
-          >
-            👥 จัดการผู้ใช้
-          </Link>
-
-          {/* 🟢 เพิ่มปุ่ม จัดการสิ่งของ ตรงนี้ */}
-          <Link 
-            to="/listings" 
-            className={`flex items-center px-4 py-3 text-sm font-medium rounded-xl transition-colors ${
-              location.pathname === '/listings' 
-                ? 'bg-teal-50 text-primaryTeal' 
-                : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
-            }`}
-          >
-            📦 จัดการสิ่งของ
-          </Link>
+          {NAV.map(({ to, label }) => (
+            <Link
+              key={to}
+              to={to}
+              className={`flex items-center px-4 py-3 text-sm font-medium rounded-xl transition-colors ${
+                location.pathname === to
+                  ? 'bg-teal-50 text-primaryTeal'
+                  : 'text-gray-600 hover:bg-gray-50 hover:text-gray-900'
+              }`}
+            >
+              {label}
+            </Link>
+          ))}
         </nav>
         
         <div className="p-4 border-t border-gray-200">
-          {/* 🟢 เรียกใช้ onClick ตรงนี้ */}
           <button onClick={handleLogout} className="w-full flex items-center justify-center px-4 py-2 text-sm font-medium text-red-600 bg-red-50 hover:bg-red-100 rounded-lg transition-colors">
-            🚪 ล็อกเอาต์
+            ออกจากระบบ
           </button>
         </div>
       </aside>
@@ -69,7 +55,6 @@ export default function AdminLayout() {
       <div className="flex-1 flex flex-col overflow-hidden">
         <header className="h-16 bg-white border-b border-gray-200 flex items-center justify-end px-8">
           <div className="flex items-center gap-3">
-            {/* 🟢 แสดงอีเมลคนล็อกอิน */}
             <span className="text-sm font-medium text-gray-700">{currentUser?.email || 'Admin'}</span>
             <div className="w-9 h-9 bg-primaryTeal rounded-full flex items-center justify-center text-white font-bold shadow-sm uppercase">
               {currentUser?.email?.charAt(0) || 'A'}
