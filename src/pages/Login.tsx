@@ -1,15 +1,27 @@
 import { useState } from 'react';
-import { useNavigate } from 'react-router-dom';
-import { signInWithEmailAndPassword, signOut } from 'firebase/auth'; // 🟢 ดึง signOut มาใช้ด้วย
-import { doc, getDoc } from 'firebase/firestore'; // 🟢 ดึงคำสั่งอ่าน Firestore
-import { auth, db } from '../firebase/config'; // 🟢 ดึง db มาใช้
+import { Navigate } from 'react-router-dom';
+import { signInWithEmailAndPassword, signOut } from 'firebase/auth';
+import { FirebaseError } from 'firebase/app';
+import { doc, getDoc } from 'firebase/firestore';
+import { auth, db } from '../firebase/config';
+import { useAuth } from '../contexts/AuthContext';
+
+const LOGIN_ERRORS: Record<string, string> = {
+  'auth/invalid-credential': 'อีเมลหรือรหัสผ่านไม่ถูกต้อง',
+  'auth/wrong-password': 'อีเมลหรือรหัสผ่านไม่ถูกต้อง',
+  'auth/user-not-found': 'อีเมลหรือรหัสผ่านไม่ถูกต้อง',
+  'auth/invalid-email': 'รูปแบบอีเมลไม่ถูกต้อง',
+  'auth/user-disabled': 'บัญชีนี้ถูกระงับการใช้งาน',
+  'auth/too-many-requests': 'พยายามเข้าสู่ระบบบ่อยเกินไป กรุณารอสักครู่แล้วลองใหม่',
+  'auth/network-request-failed': 'เชื่อมต่ออินเทอร์เน็ตไม่ได้ กรุณาตรวจสอบการเชื่อมต่อ',
+};
 
 export default function Login() {
+  const { currentUser, isAdmin } = useAuth();
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [isLoading, setIsLoading] = useState(false);
   const [errorMsg, setErrorMsg] = useState('');
-  const navigate = useNavigate();
 
   const handleLogin = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -17,36 +29,23 @@ export default function Login() {
     setErrorMsg('');
 
     try {
-      // 1. ล็อกอินผ่าน Firebase Auth
-      const userCredential = await signInWithEmailAndPassword(auth, email, password);
-      const user = userCredential.user;
-
-      // 2. 🟢 วิ่งไปเช็กสิทธิ์ใน Firestore
-      const userDocRef = doc(db, 'users', user.uid);
-      const userDocSnap = await getDoc(userDocRef);
-
-      if (userDocSnap.exists()) {
-        const userData = userDocSnap.data();
-        if (userData.role === 'admin') {
-          // ถ้าเป็น Admin ให้เข้าหน้า Dashboard ได้
-          navigate('/');
-        } else {
-          // ถ้าเป็น User ทั่วไป ให้เตะออกและโชว์ Error
-          await signOut(auth);
-          setErrorMsg('คุณไม่มีสิทธิ์เข้าถึงระบบหลังบ้านครับ');
-        }
-      } else {
-         // กรณีไม่มีข้อมูลใน Firestore เลย
-         await signOut(auth);
-         setErrorMsg('ไม่พบข้อมูลผู้ใช้งานในระบบ');
+      const { user } = await signInWithEmailAndPassword(auth, email, password);
+      // Only admins may stay signed in; AuthContext sees the same role and
+      // the redirect below happens once it has.
+      const snap = await getDoc(doc(db, 'users', user.uid));
+      if (!snap.exists() || snap.data().role !== 'admin') {
+        await signOut(auth);
+        setErrorMsg(snap.exists() ? 'บัญชีนี้ไม่มีสิทธิ์เข้าถึงระบบหลังบ้าน' : 'ไม่พบข้อมูลผู้ใช้งานในระบบ');
       }
-
-    } catch (error: any) {
-      setErrorMsg('อีเมลหรือรหัสผ่านไม่ถูกต้อง');
+    } catch (error) {
+      const code = error instanceof FirebaseError ? error.code : '';
+      setErrorMsg(LOGIN_ERRORS[code] || `เข้าสู่ระบบไม่สำเร็จ (${code || 'unknown'})`);
     } finally {
       setIsLoading(false);
     }
   };
+
+  if (currentUser && isAdmin) return <Navigate to="/" replace />;
 
   return (
     <div className="min-h-screen bg-gray-50 flex flex-col justify-center py-12 sm:px-6 lg:px-8 font-sans">

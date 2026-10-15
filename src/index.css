@@ -1,1 +1,7 @@
 @import "tailwindcss";
+
+/* Tailwind v4 reads the theme from CSS, not tailwind.config.js. Same brand
+   teal as the app (lib/theme/app_theme.dart AppColors.primary). */
+@theme {
+  --color-primaryTeal: #14877B;
+}
