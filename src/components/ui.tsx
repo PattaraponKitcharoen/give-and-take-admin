@@ -25,9 +25,10 @@ const STATUS: Record<string, { label: string; cls: string }> = {
   // users
   user_active: { label: 'ปกติ', cls: 'bg-green-100 text-green-800' },
   user_banned: { label: 'ถูกระงับ', cls: 'bg-red-100 text-red-800' },
+  user_deleted: { label: 'ลบบัญชีแล้ว', cls: 'bg-gray-200 text-gray-600' },
 };
 
-/** kind="user" maps active/banned to the account labels. */
+/** kind="user" maps active/banned/deleted to the account labels. */
 export function StatusBadge({ status, kind = 'listing' }: { status: string; kind?: 'listing' | 'user' }) {
   const s = STATUS[kind === 'user' ? `user_${status}` : status] || { label: status, cls: 'bg-gray-100 text-gray-700' };
   return <span className={`inline-flex items-center px-2.5 py-0.5 rounded-full text-xs font-semibold ${s.cls}`}>{s.label}</span>;

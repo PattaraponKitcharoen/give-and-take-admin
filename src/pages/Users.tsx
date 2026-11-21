@@ -427,7 +427,7 @@ export default function Users() {
                       <div className="text-[10px] text-gray-400 font-mono mt-1">ID: {user.id}</div>
                     </td>
                     <td className="px-6 py-4">
-                      <StatusBadge status={user.status === 'banned' ? 'banned' : 'active'} kind="user" />
+                      <StatusBadge status={user.status === 'banned' || user.status === 'deleted' ? user.status : 'active'} kind="user" />
                       {user.status === 'banned' && (
                         <div className="text-[11px] text-red-600 mt-1">{user.banned_until_string ? `ถึง ${user.banned_until_string}` : 'ถาวร'}</div>
                       )}
@@ -556,6 +556,11 @@ export default function Users() {
 
                   <div className="pt-4 border-t border-gray-100 space-y-3">
                     <h5 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-1">จัดการบัญชี</h5>
+                    {selectedUser.status === 'deleted' ? (
+                      <p className="rounded-xl bg-gray-50 border border-gray-200 p-3 text-sm text-gray-600">
+                        ผู้ใช้ลบบัญชีแล้ว ข้อมูลส่วนตัวถูกลบ เหลือไว้เฉพาะประวัติการแลก แชท และรีวิว
+                      </p>
+                    ) : (<>
                     <div className="flex gap-3">
                       {selectedUser.is_email_verified ? (
                         <div className="flex-1 py-2.5 rounded-xl text-sm font-semibold text-center bg-emerald-50 text-emerald-700 border border-emerald-100">
@@ -629,6 +634,7 @@ export default function Users() {
                         </div>
                       </div>
                     )}
+                    </>)}
                   </div>
                 </>
               )}
