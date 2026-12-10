@@ -115,6 +115,8 @@ export default function Users() {
   const [selectedUser, setSelectedUser] = useState<UserData | null>(null);
   const [isUpdating, setIsUpdating] = useState(false);
   const [banForm, setBanForm] = useState<{ reason: string; detail: string; days: number | null } | null>(null);
+  // Deleting on the user's request (e.g. by email): the admin types the account's email to confirm.
+  const [deleteForm, setDeleteForm] = useState<{ note: string; confirm: string } | null>(null);
 
   const [modalView, setModalView] = useState<'profile' | 'items' | 'reviews'>('profile');
   const [userItems, setUserItems] = useState<ListingData[]>([]);
@@ -171,6 +173,23 @@ export default function Users() {
   // Marks the email verified in Firebase Auth (what the app checks) through
   // adminModerate; logged in the admin history. For testing, or for someone
   // who can't receive the verification mail.
+  const handleDeleteAccount = async (user: UserData, note: string) => {
+    setIsUpdating(true);
+    try {
+      await adminModerate({ action: 'delete_account', userId: user.id, note });
+      const gone = { ...user, status: 'deleted', email: '', tel: '' };
+      setUsers(users.map(u => u.id === user.id ? { ...u, ...gone } : u));
+      setSelectedUser(gone);
+      setDeleteForm(null);
+      toast.success('ลบบัญชีแล้ว');
+    } catch (error) {
+      console.error("เกิดข้อผิดพลาด:", error);
+      toast.error(`ลบบัญชีไม่สำเร็จ: ${(error as Error).message}`);
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
   const handleVerifyEmail = async (user: UserData) => {
     if (!confirm(`ยืนยันอีเมล ${user.email} แทนผู้ใช้?\nบัญชีนี้จะลงของและยื่นข้อเสนอได้ทันทีโดยไม่ต้องกดลิงก์ในอีเมล`)) return;
     setIsUpdating(true);
@@ -329,6 +348,7 @@ export default function Users() {
   const closeModal = () => {
     setSelectedUser(null);
     setBanForm(null);
+    setDeleteForm(null);
     setModalView('profile'); 
   };
 
@@ -631,6 +651,42 @@ export default function Users() {
                               days: banForm.days,
                             })}
                             className="flex-1 py-2 rounded-lg text-sm font-semibold bg-red-600 text-white">ยืนยันระงับบัญชี</button>
+                        </div>
+                      </div>
+                    )}
+                    {!deleteForm ? (
+                      <button type="button" disabled={isUpdating}
+                        onClick={() => { setBanForm(null); setDeleteForm({ note: '', confirm: '' }); }}
+                        className="w-full py-2.5 font-semibold rounded-xl text-sm transition-all border border-gray-200 text-gray-600 hover:bg-gray-50 disabled:opacity-50">
+                        🗑 ลบบัญชีตามคำขอของผู้ใช้
+                      </button>
+                    ) : (
+                      <div className="rounded-xl border border-red-200 p-4 space-y-3 bg-white">
+                        <p className="text-sm text-gray-700">
+                          ลบแบบเดียวกับปุ่มลบบัญชีในแอป: ข้อมูลส่วนตัว ประกาศที่ยังไม่ได้แลก และข้อเสนอที่รอตอบจะถูกลบ
+                          ส่วนแชท รีวิว และประวัติการแลกจะเหลือไว้ในชื่อ "ผู้ใช้ที่ลบบัญชีแล้ว" <span className="font-bold text-red-700">ย้อนกลับไม่ได้</span>
+                        </p>
+                        <div>
+                          <label htmlFor="delete-note" className="text-xs font-bold text-gray-500">ที่มาของคำขอ (บันทึกไว้ในประวัติ)</label>
+                          <input id="delete-note" value={deleteForm.note} onChange={e => setDeleteForm({ ...deleteForm, note: e.target.value })}
+                            placeholder="เช่น ขอทางอีเมลวันที่ ..." className="mt-1 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm" />
+                        </div>
+                        <div>
+                          <label htmlFor="delete-confirm" className="text-xs font-bold text-gray-500">
+                            พิมพ์ {selectedUser.email ? 'อีเมลของบัญชีนี้' : 'ID ของบัญชีนี้'} เพื่อยืนยัน
+                          </label>
+                          <input id="delete-confirm" value={deleteForm.confirm} onChange={e => setDeleteForm({ ...deleteForm, confirm: e.target.value })}
+                            placeholder={selectedUser.email || selectedUser.id} className="mt-1 w-full border border-gray-200 rounded-lg px-3 py-2 text-sm" />
+                        </div>
+                        <div className="flex gap-2 justify-end">
+                          <button type="button" onClick={() => setDeleteForm(null)} className="px-4 py-2 text-sm rounded-lg border border-gray-200">ยกเลิก</button>
+                          <button type="button"
+                            disabled={isUpdating || !deleteForm.note.trim() ||
+                              deleteForm.confirm.trim().toLowerCase() !== (selectedUser.email || selectedUser.id).toLowerCase()}
+                            onClick={() => handleDeleteAccount(selectedUser, deleteForm.note.trim())}
+                            className="px-4 py-2 text-sm rounded-lg bg-red-600 text-white font-semibold disabled:opacity-40">
+                            ลบบัญชีถาวร
+                          </button>
                         </div>
                       </div>
                     )}

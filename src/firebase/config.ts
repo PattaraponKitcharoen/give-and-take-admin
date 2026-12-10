@@ -24,7 +24,8 @@ export const db = getFirestore(app);
 // Same region as the app's Cloud Functions (functions/index.js).
 export const functions = getFunctions(app, "asia-southeast1");
 
-export type ModerateAction = 'dismiss' | 'ban_listing' | 'unban_listing' | 'ban_user' | 'unban_user' | 'verify_email';
+export type ModerateAction =
+  | 'dismiss' | 'ban_listing' | 'unban_listing' | 'ban_user' | 'unban_user' | 'verify_email' | 'delete_account';
 export interface ModerateRequest {
   action: ModerateAction;
   reason?: string;
