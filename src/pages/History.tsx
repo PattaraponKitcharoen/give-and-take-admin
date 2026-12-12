@@ -24,6 +24,8 @@ const LABEL: Record<string, { text: string; cls: string }> = {
   unban_user: { text: 'ปลดระงับบัญชี', cls: 'bg-green-100 text-green-800' },
   ban_listing: { text: 'ระงับประกาศ', cls: 'bg-red-100 text-red-800' },
   unban_listing: { text: 'ปลดระงับประกาศ', cls: 'bg-green-100 text-green-800' },
+  delete_listing: { text: 'ลบประกาศ', cls: 'bg-red-100 text-red-800' },
+  clear_ai_review: { text: 'ตรวจแล้ว AI แจ้งผิด', cls: 'bg-gray-100 text-gray-700' },
   dismiss: { text: 'ยกเลิกรายงาน', cls: 'bg-gray-100 text-gray-700' },
   verify_email: { text: 'ยืนยันอีเมลแทน', cls: 'bg-blue-100 text-blue-800' },
 };

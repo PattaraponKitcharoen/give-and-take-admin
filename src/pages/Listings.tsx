@@ -1,5 +1,5 @@
 import { useState, useEffect, useMemo } from 'react';
-import { collection, query, getDocs, limit, doc, getDoc, orderBy, startAfter } from 'firebase/firestore';
+import { collection, query, getDocs, limit, doc, getDoc, orderBy, startAfter, where, getCountFromServer } from 'firebase/firestore';
 import type { QueryDocumentSnapshot } from 'firebase/firestore';
 import { db, adminModerate } from '../firebase/config';
 import { useToast } from '../components/Toast';
@@ -21,7 +21,50 @@ interface ListingData {
   created_at_string: string;
   updated_at_string: string;
   updated_at_ms: number;
+  ai: AiReview | null;
 }
+
+/** listings.ai_review, written by the listingScan Cloud Function after posting. */
+type AiVerdict = 'normal' | 'unclear' | 'suspicious';
+interface AiReview {
+  verdict: AiVerdict;
+  reason: string;
+  failed: boolean;
+  previousVerdict: AiVerdict | null;  // set when an admin marked it as checked
+}
+
+const AI_LABEL: Record<AiVerdict, { text: string; cls: string }> = {
+  normal: { text: 'ปกติ', cls: 'bg-green-50 text-green-700 border-green-200' },
+  unclear: { text: 'ไม่ระบุ', cls: 'bg-amber-50 text-amber-700 border-amber-200' },
+  suspicious: { text: 'ผิดปกติ', cls: 'bg-red-50 text-red-700 border-red-200' },
+};
+
+type AiFilter = 'all' | 'flagged' | 'suspicious' | 'unclear' | 'normal' | 'unscanned';
+// Filters the server can answer (the field exists); "unscanned" is checked on the loaded page.
+const AI_SERVER_FILTER: Partial<Record<AiFilter, AiVerdict[]>> = {
+  flagged: ['unclear', 'suspicious'], suspicious: ['suspicious'], unclear: ['unclear'], normal: ['normal'],
+};
+
+function AiBadge({ ai }: { ai: AiReview | null }) {
+  if (!ai) return <span className="text-xs text-gray-400">ยังไม่สแกน</span>;
+  const l = AI_LABEL[ai.verdict];
+  return (
+    <span title={ai.reason} className={`inline-flex items-center gap-1 px-2 py-0.5 rounded-md border text-xs font-semibold ${l.cls}`}>
+      {l.text}{ai.previousVerdict ? ' (ตรวจแล้ว)' : ''}
+    </span>
+  );
+}
+
+const aiOf = (r: Record<string, unknown> | undefined): AiReview | null => {
+  if (!r || !['normal', 'unclear', 'suspicious'].includes(r.verdict as string)) return null;
+  const prev = r.previous_verdict as string | undefined;
+  return {
+    verdict: r.verdict as AiVerdict,
+    reason: (r.reason as string) || '',
+    failed: r.failed === true,
+    previousVerdict: prev === 'unclear' || prev === 'suspicious' || prev === 'normal' ? prev : null,
+  };
+};
 
 // 🟢 1. เพิ่ม Interface สำหรับเก็บข้อมูล User
 interface UserData {
@@ -52,10 +95,13 @@ const CATEGORIES = [
 
 /** One page of listings. Owner names come from the listing itself
  * (owner_name); only listings missing it look the owner up, once each. */
-async function loadListingsPage(after: QueryDocumentSnapshot | null) {
-  const q = after
-    ? query(collection(db, 'listings'), orderBy('created_at', 'desc'), startAfter(after), limit(LISTINGS_PAGE))
-    : query(collection(db, 'listings'), orderBy('created_at', 'desc'), limit(LISTINGS_PAGE));
+async function loadListingsPage(after: QueryDocumentSnapshot | null, verdicts: AiVerdict[] | null) {
+  // Filtering on the AI verdict uses the (ai_review.verdict, created_at) index.
+  const q = query(collection(db, 'listings'),
+    ...(verdicts ? [where('ai_review.verdict', 'in', verdicts)] : []),
+    orderBy('created_at', 'desc'),
+    ...(after ? [startAfter(after)] : []),
+    limit(LISTINGS_PAGE));
   const snap = await getDocs(q);
   const missing = [...new Set(snap.docs
     .filter((d) => !d.data().owner_name && d.data().owner_id)
@@ -84,6 +130,7 @@ async function loadListingsPage(after: QueryDocumentSnapshot | null) {
       created_at_string: created ? fmtDateTime(created) : 'ไม่ระบุ',
       updated_at_string: updated ? fmtDateTime(updated) : 'ไม่ระบุ',
       updated_at_ms: updated ? updated.getTime() : 0,
+      ai: aiOf(data.ai_review),
     };
   });
   return { items, last: snap.docs[snap.docs.length - 1] ?? null, hasMore: snap.docs.length === LISTINGS_PAGE };
@@ -107,6 +154,22 @@ export default function Listings() {
   const [searchTerm, setSearchTerm] = useState('');
   const [filterStatus, setFilterStatus] = useState<'all' | 'active' | 'in_progress' | 'completed' | 'banned'>('all');
   const [filterCategory, setFilterCategory] = useState('all');
+  const [aiFilter, setAiFilter] = useState<AiFilter>('all');
+  const serverVerdicts = AI_SERVER_FILTER[aiFilter] ?? null;
+  const serverKey = serverVerdicts ? serverVerdicts.join(',') : '';
+  // Listings the AI flagged that no admin has checked yet, across all listings.
+  const [flaggedCount, setFlaggedCount] = useState<number | null>(null);
+  const refreshFlagged = () => {
+    getCountFromServer(query(collection(db, 'listings'), where('ai_review.verdict', 'in', ['unclear', 'suspicious'])))
+      .then((c) => setFlaggedCount(c.data().count))
+      .catch((e) => console.error('นับประกาศที่ AI แจ้งไม่สำเร็จ:', e));
+  };
+  useEffect(refreshFlagged, []);
+  // A different server filter means a fresh first page.
+  const changeAiFilter = (f: AiFilter) => {
+    if ((AI_SERVER_FILTER[f] ?? null)?.join(',') !== serverVerdicts?.join(',')) setIsLoading(true);
+    setAiFilter(f);
+  };
 
   const [sortConfig, setSortConfig] = useState<{ key: 'coins' | 'date' | null, direction: 'asc' | 'desc' }>({ 
     key: 'date', 
@@ -121,7 +184,7 @@ export default function Listings() {
 
   useEffect(() => {
     let cancelled = false;
-    loadListingsPage(null)
+    loadListingsPage(null, serverKey ? (serverKey.split(',') as AiVerdict[]) : null)
       .then((page) => {
         if (cancelled) return;
         setListings(page.items);
@@ -131,13 +194,13 @@ export default function Listings() {
       .catch((error) => console.error("เกิดข้อผิดพลาดในการดึงข้อมูลสิ่งของ:", error))
       .finally(() => { if (!cancelled) setIsLoading(false); });
     return () => { cancelled = true; };
-  }, []);
+  }, [serverKey]);
 
   const loadMore = async () => {
     if (!lastDoc) return;
     setIsLoadingMore(true);
     try {
-      const page = await loadListingsPage(lastDoc);
+      const page = await loadListingsPage(lastDoc, serverVerdicts);
       setListings((prev) => [...prev, ...page.items]);
       setLastDoc(page.last ?? lastDoc);
       setHasMore(page.hasMore);
@@ -165,6 +228,43 @@ export default function Listings() {
     } catch (error) {
       console.error("เกิดข้อผิดพลาด:", error);
       toast.error(`อัปเดตสถานะไม่สำเร็จ: ${(error as Error).message}`);
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
+  // Permanently removes the listing and its photos; pending offers on it are
+  // cancelled and the owner is told why (adminModerate "delete_listing").
+  const handleDeleteListing = async (item: ListingData) => {
+    if (!confirm(`ลบประกาศ "${item.title}" ถาวร?\nรูปจะถูกลบด้วย และกู้คืนไม่ได้`)) return;
+    setIsUpdating(true);
+    try {
+      await adminModerate({ action: 'delete_listing', listingId: item.id, reason: banReason, report: { type: 'listing', id: item.id } });
+      setListings((prev) => prev.filter((l) => l.id !== item.id));
+      setSelectedItem(null);
+      refreshFlagged();
+      toast.success('ลบประกาศแล้ว');
+    } catch (error) {
+      console.error('เกิดข้อผิดพลาด:', error);
+      toast.error(`ลบไม่สำเร็จ: ${(error as Error).message}`);
+    } finally {
+      setIsUpdating(false);
+    }
+  };
+
+  // The AI flagged it, an admin looked and it's fine.
+  const handleClearAi = async (item: ListingData) => {
+    setIsUpdating(true);
+    try {
+      await adminModerate({ action: 'clear_ai_review', listingId: item.id });
+      const ai: AiReview | null = item.ai ? { ...item.ai, verdict: 'normal', previousVerdict: item.ai.verdict } : null;
+      setListings((prev) => prev.map((l) => (l.id === item.id ? { ...l, ai } : l)));
+      setSelectedItem({ ...item, ai });
+      refreshFlagged();
+      toast.success('บันทึกว่าตรวจแล้ว ปกติ');
+    } catch (error) {
+      console.error('เกิดข้อผิดพลาด:', error);
+      toast.error(`บันทึกไม่สำเร็จ: ${(error as Error).message}`);
     } finally {
       setIsUpdating(false);
     }
@@ -220,7 +320,9 @@ export default function Listings() {
                           item.owner_name?.toLowerCase().includes(searchTerm.toLowerCase());
       const matchStatus = filterStatus === 'all' || item.status === filterStatus;
       const matchCategory = filterCategory === 'all' || item.category === filterCategory;
-      return matchSearch && matchStatus && matchCategory;
+      const matchAi = aiFilter === 'unscanned' ? !item.ai
+        : serverVerdicts ? !!item.ai && serverVerdicts.includes(item.ai.verdict) : true;
+      return matchSearch && matchStatus && matchCategory && matchAi;
     });
 
     if (sortConfig.key) {
@@ -239,7 +341,7 @@ export default function Listings() {
     }
 
     return result;
-  }, [listings, searchTerm, filterStatus, filterCategory, sortConfig]);
+  }, [listings, searchTerm, filterStatus, filterCategory, aiFilter, serverVerdicts, sortConfig]);
 
   const stats = {
     total: listings.length,
@@ -251,7 +353,7 @@ export default function Listings() {
     <div className="max-w-7xl mx-auto relative">
       <PageHeader title="สิ่งของ" subtitle="ตรวจสอบประกาศและระงับประกาศที่ไม่เหมาะสม" />
 
-      <div className="grid grid-cols-1 md:grid-cols-3 gap-4 mb-6">
+      <div className="grid grid-cols-1 md:grid-cols-4 gap-4 mb-6">
         <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 flex items-center justify-between">
           <div><p className="text-sm text-gray-500 font-semibold">สิ่งของทั้งหมด</p><p className="text-2xl font-black text-gray-800">{stats.total}</p></div>
           <div className="p-3 bg-blue-50 text-blue-600 rounded-lg text-xl">📦</div>
@@ -264,6 +366,11 @@ export default function Listings() {
           <div><p className="text-sm text-gray-500 font-semibold">ถูกระงับ (Banned)</p><p className="text-2xl font-black text-red-600">{stats.banned}</p></div>
           <div className="p-3 bg-red-50 text-red-600 rounded-lg text-xl">🚫</div>
         </div>
+        <button onClick={() => changeAiFilter('flagged')}
+          className="text-left bg-white p-4 rounded-xl shadow-sm border border-gray-100 flex items-center justify-between hover:border-amber-300 transition-colors">
+          <div><p className="text-sm text-gray-500 font-semibold">AI ให้ตรวจ</p><p className="text-2xl font-black text-amber-600">{flaggedCount ?? '–'}</p></div>
+          <div className="p-3 bg-amber-50 text-amber-600 rounded-lg text-xl">🤖</div>
+        </button>
       </div>
 
       <div className="bg-white p-4 rounded-xl shadow-sm border border-gray-100 mb-6 flex flex-wrap gap-4 items-center">
@@ -295,6 +402,18 @@ export default function Listings() {
           <option value="all">ทุกหมวดหมู่</option>
           {CATEGORIES.map((c) => <option key={c} value={c}>{c}</option>)}
         </select>
+        <select
+          value={aiFilter}
+          onChange={(e) => changeAiFilter(e.target.value as AiFilter)}
+          className="px-4 py-2 bg-gray-50 border border-gray-200 rounded-lg text-sm font-medium focus:outline-none focus:ring-2 focus:ring-teal-500"
+        >
+          <option value="all">AI: ทั้งหมด</option>
+          <option value="flagged">AI: ให้ตรวจ (ไม่ระบุ + ผิดปกติ)</option>
+          <option value="suspicious">AI: ผิดปกติ</option>
+          <option value="unclear">AI: ไม่ระบุ</option>
+          <option value="normal">AI: ปกติ</option>
+          <option value="unscanned">AI: ยังไม่สแกน</option>
+        </select>
       </div>
 
       <div className="bg-white rounded-2xl shadow-sm border border-gray-100 overflow-hidden">
@@ -317,14 +436,15 @@ export default function Listings() {
                   อัปเดตล่าสุด {sortConfig.key === 'date' ? (sortConfig.direction === 'asc' ? '↑' : '↓') : <span className="text-gray-300 group-hover:text-gray-500">↕</span>}
                 </th>
                 <th className="px-6 py-4">สถานะ</th>
+                <th className="px-6 py-4">AI</th>
                 <th className="px-6 py-4 text-center">จัดการ</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-gray-100">
               {isLoading ? (
-                <tr><td colSpan={6} className="px-6 py-8 text-center text-gray-400">กำลังโหลดข้อมูลสิ่งของ...</td></tr>
+                <tr><td colSpan={7} className="px-6 py-8 text-center text-gray-400">กำลังโหลดข้อมูลสิ่งของ...</td></tr>
               ) : processedListings.length === 0 ? (
-                <tr><td colSpan={6} className="px-6 py-8 text-center text-gray-400">ไม่พบสิ่งของที่ตรงกับเงื่อนไข</td></tr>
+                <tr><td colSpan={7} className="px-6 py-8 text-center text-gray-400">ไม่พบสิ่งของที่ตรงกับเงื่อนไข</td></tr>
               ) : (
                 processedListings.map((item) => (
                   <tr key={item.id} className="hover:bg-gray-50 transition-colors">
@@ -359,6 +479,9 @@ export default function Listings() {
                     </td>
                     <td className="px-6 py-4">
                       <StatusBadge status={item.status} />
+                    </td>
+                    <td className="px-6 py-4">
+                      <AiBadge ai={item.ai} />
                     </td>
                     <td className="px-6 py-4 text-center">
                       <button 
@@ -441,6 +564,29 @@ export default function Listings() {
                 </div>
               </div>
 
+              <div className="mb-6">
+                <h5 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">ผล AI ตรวจประกาศ</h5>
+                {selectedItem.ai ? (
+                  <div className={`p-4 rounded-xl border text-sm ${AI_LABEL[selectedItem.ai.verdict].cls}`}>
+                    <div className="flex items-center justify-between gap-3">
+                      <span className="font-bold">
+                        {AI_LABEL[selectedItem.ai.verdict].text}
+                        {selectedItem.ai.previousVerdict && ` (แอดมินตรวจแล้ว เดิม AI บอกว่า${AI_LABEL[selectedItem.ai.previousVerdict].text})`}
+                      </span>
+                      {selectedItem.ai.verdict !== 'normal' && (
+                        <button disabled={isUpdating} onClick={() => handleClearAi(selectedItem)}
+                          className="shrink-0 px-3 py-1.5 bg-white border border-gray-200 text-gray-700 text-xs font-semibold rounded-lg hover:bg-gray-50 disabled:opacity-50">
+                          ตรวจแล้ว ปกติ
+                        </button>
+                      )}
+                    </div>
+                    {selectedItem.ai.reason && <p className="mt-1">{selectedItem.ai.reason}</p>}
+                  </div>
+                ) : (
+                  <p className="text-sm text-gray-400">ยังไม่ได้สแกน (สแกนเฉพาะประกาศที่เปิดแลกอยู่ หลังลงหรือแก้ไข)</p>
+                )}
+              </div>
+
               <div>
                 <h5 className="text-xs font-bold text-gray-400 uppercase tracking-wider mb-2">รายละเอียด (Description)</h5>
                 <div className="p-4 bg-gray-50 rounded-xl text-sm text-gray-700 leading-relaxed border border-gray-100 min-h-[100px] whitespace-pre-wrap">
@@ -470,15 +616,37 @@ export default function Listings() {
                   >
                     ระงับประกาศ
                   </button>
+                  <button
+                    disabled={isUpdating}
+                    onClick={() => handleDeleteListing(selectedItem)}
+                    className="px-5 py-2.5 bg-white text-red-700 border border-red-200 font-semibold rounded-lg hover:bg-red-50 transition-colors disabled:opacity-50"
+                  >
+                    ลบประกาศ
+                  </button>
                 </div>
               ) : (
-                <button 
-                  disabled={isUpdating}
-                  onClick={() => handleUpdateListingStatus(selectedItem.id, 'active')}
-                  className="w-full py-2.5 bg-green-600 text-white font-semibold rounded-lg hover:bg-green-700 transition-colors disabled:opacity-50"
-                >
-                  ยกเลิกการระงับ
-                </button>
+                <div className="space-y-3">
+                  <button 
+                    disabled={isUpdating}
+                    onClick={() => handleUpdateListingStatus(selectedItem.id, 'active')}
+                    className="w-full py-2.5 bg-green-600 text-white font-semibold rounded-lg hover:bg-green-700 transition-colors disabled:opacity-50"
+                  >
+                    ยกเลิกการระงับ
+                  </button>
+                  <div className="flex gap-3">
+                    <select value={banReason} onChange={e => setBanReason(e.target.value)}
+                      className="flex-1 border border-gray-200 rounded-lg px-3 py-2 text-sm bg-white">
+                      {LISTING_BAN_REASONS.map(r => <option key={r} value={r}>เหตุผล: {r}</option>)}
+                    </select>
+                    <button
+                      disabled={isUpdating}
+                      onClick={() => handleDeleteListing(selectedItem)}
+                      className="px-5 py-2.5 bg-white text-red-700 border border-red-200 font-semibold rounded-lg hover:bg-red-50 transition-colors disabled:opacity-50"
+                    >
+                      ลบประกาศ
+                    </button>
+                  </div>
+                </div>
               )}
             </div>
 

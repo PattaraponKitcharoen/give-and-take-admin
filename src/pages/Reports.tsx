@@ -48,7 +48,7 @@ interface Group {
 
 const TYPE_LABEL: Record<Report['target_type'], string> = { listing: '📦 ประกาศ', user: '👤 ผู้ใช้', chat: '💬 แชท' };
 const ACTION_LABEL: Record<string, string> = {
-  dismiss: 'ยกเลิกรายงาน', ban_listing: 'ระงับประกาศ', ban_user: 'ระงับบัญชี',
+  dismiss: 'ยกเลิกรายงาน', ban_listing: 'ระงับประกาศ', delete_listing: 'ลบประกาศ', ban_user: 'ระงับบัญชี',
 };
 const USER_BAN_REASONS = ['ฉ้อโกง / หลอกลวง', 'คุกคาม / ใช้คำหยาบ', 'ของผิดกฎหมายหรือต้องห้าม', 'สแปม / ลงของซ้ำ', 'ไม่มาตามนัดซ้ำหลายครั้ง', 'อื่นๆ'];
 const LISTING_BAN_REASONS = ['ของผิดกฎหมายหรือต้องห้าม', 'ของปลอม / ละเมิดลิขสิทธิ์', 'รูปหรือรายละเอียดไม่ตรงกับของจริง', 'หลอกลวง', 'สแปม / ลงซ้ำ', 'ไม่เหมาะสม'];

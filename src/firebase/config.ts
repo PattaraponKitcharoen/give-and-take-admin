@@ -1,7 +1,7 @@
 import { initializeApp } from "firebase/app";
-import { getAuth } from "firebase/auth";
-import { getFirestore } from "firebase/firestore";
-import { getFunctions, httpsCallable } from "firebase/functions";
+import { getAuth, connectAuthEmulator } from "firebase/auth";
+import { getFirestore, connectFirestoreEmulator } from "firebase/firestore";
+import { getFunctions, httpsCallable, connectFunctionsEmulator } from "firebase/functions";
 
 // Values come from .env.local (see .env.example), so this file can be in git.
 const env = import.meta.env;
@@ -24,8 +24,19 @@ export const db = getFirestore(app);
 // Same region as the app's Cloud Functions (functions/index.js).
 export const functions = getFunctions(app, "asia-southeast1");
 
+// Local testing against the app repo's Firebase emulators (project
+// demo-give-and-take, seeded by functions/scripts/seedEmulator.js):
+// `npm run dev -- --mode emulator` with VITE_USE_FIREBASE_EMULATOR=true in
+// .env.emulator.local. Never set for a real deploy.
+if (env.VITE_USE_FIREBASE_EMULATOR === "true") {
+  connectAuthEmulator(auth, "http://127.0.0.1:9099", { disableWarnings: true });
+  connectFirestoreEmulator(db, "127.0.0.1", 8080);
+  connectFunctionsEmulator(functions, "127.0.0.1", 5001);
+}
+
 export type ModerateAction =
-  | 'dismiss' | 'ban_listing' | 'unban_listing' | 'ban_user' | 'unban_user' | 'verify_email' | 'delete_account';
+  | 'dismiss' | 'ban_listing' | 'unban_listing' | 'delete_listing' | 'clear_ai_review'
+  | 'ban_user' | 'unban_user' | 'verify_email' | 'delete_account';
 export interface ModerateRequest {
   action: ModerateAction;
   reason?: string;
